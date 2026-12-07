@@ -38,7 +38,7 @@ class Settings:
     PASSWORD = getenv("PASSWORD", mandatory=True)
     DEBUG = bool(getenv("DEBUG", default=False))
     WORKDIR = Path(getenv("WORKDIR", default="/data")).resolve()
-    PROTONVPN_VERSION = getenv("PROTONVPN_APP_VERSION", default="4.21.0")
+    PROTONVPN_VERSION = getenv("PROTONVPN_APP_VERSION", default="6.3.0")
     PROTONVPN_APP_VERSION = get_app_version(PROTONVPN_VERSION)
     USER_AGENT = (
         f"ProtonVPN/{PROTONVPN_VERSION} (Linux; {distro.name()}/{distro.version()})"
