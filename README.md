@@ -14,7 +14,15 @@ The generated wireguard configuration files are to be used in Linux environments
 
 ## Usage
 
-- Build the image
+The image is published to the GitHub Container Registry by the
+[`docker-publish`](.github/workflows/docker-publish.yaml) workflow on every push to
+`main` and on `v*.*.*` tags.
+
+- Pull the image
+  ```sh
+  docker pull ghcr.io/elfkuzco/protonvpn-wireguard-config-downloader:latest
+  ```
+- Build the image locally
   ```sh
   docker build -t protonvpn-wireguard-config-downloader .
   ```
