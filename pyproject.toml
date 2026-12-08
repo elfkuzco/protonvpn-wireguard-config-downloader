@@ -162,9 +162,9 @@ typeCheckingMode="strict"
 disableBytesTypePromotions = true
 
 [tool.uv.sources]
-proton-core = { url = "https://github.com/ProtonVPN/python-proton-core/archive/refs/tags/v0.2.0.zip" }
+proton-core = { url = "https://github.com/ProtonVPN/python-proton-core/archive/refs/tags/v0.4.0.zip" }
 proton-vpn-logger = { url = "https://github.com/ProtonVPN/python-proton-vpn-logger/archive/refs/tags/v0.2.1.zip" }
-proton-vpn-api-core = { url = "https://github.com/ProtonVPN/python-proton-vpn-api-core/archive/refs/tags/v0.32.2.zip" }
+proton-vpn-api-core = { url = "https://github.com/ProtonVPN/python-proton-vpn-api-core/archive/refs/tags/v0.42.3.zip" }
 
 [dependency-groups]
 dev = [

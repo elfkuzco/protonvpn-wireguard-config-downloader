@@ -1,14 +1,21 @@
+import json
+import time
 from collections.abc import Generator
-from typing import cast
+from pathlib import Path
+from typing import Any, cast
 
 from proton.session.exceptions import (  # pyright: ignore[reportMissingTypeStubs]
     ProtonAPIError,
 )
 from proton.sso import ProtonSSO  # pyright: ignore[reportMissingTypeStubs]
 from proton.vpn.core.connection import (  # pyright: ignore[reportMissingTypeStubs]
+    ProtocolPorts,
     VPNServer,
 )
 from proton.vpn.session import VPNSession  # pyright: ignore[reportMissingTypeStubs]
+from proton.vpn.session.key_mgr import (  # pyright: ignore[reportMissingTypeStubs]
+    KeyHandler,
+)
 from proton.vpn.session.servers.types import (  # pyright: ignore[reportMissingTypeStubs]
     ServerFeatureEnum,
 )
@@ -71,13 +78,94 @@ async def login(username: str, password: str) -> VPNSession:
 
 async def logout(session: VPNSession) -> None:
     """Log out from the Proton VPN account."""
-    if session.authenticated:
-        logger.debug("Logging out...")
-        try:
-            await session.async_logout()  # pyright: ignore[reportUnknownMemberType]
-        except ProtonAPIError as e:
-            raise _api_error(e) from e
+    if not session.authenticated:
+        return
+    logger.debug("Logging out...")
+    try:
+        await session.async_logout()  # pyright: ignore[reportUnknownMemberType]
+    except ProtonAPIError as e:
+        raise _api_error(e) from e
     logger.info("Logged out from ProtonVPN.")
+
+
+_KEY_FILENAME = "ed25519_sk.pem"
+_CERT_FILENAME = "certificate.json"
+_SECONDS_PER_DAY = 24 * 60 * 60
+
+
+async def _request_persistent_certificate(
+    session: VPNSession, keys: KeyHandler
+) -> dict[str, Any]:
+    """Ask Proton to certify keys the way account.protonvpn.com does.
+
+    A persistent certificate is what the website issues for third-party
+    WireGuard clients: it is not tied to this login session (so logging out
+    does not revoke it) and does not need the official app's local agent to
+    activate the connection.
+    """
+    duration_min = Settings.WIREGUARD_CERT_DURATION_DAYS * 24 * 60
+    payload = {
+        "ClientPublicKey": keys.ed25519_pk_pem,
+        "Mode": "persistent",
+        "DeviceName": Settings.WIREGUARD_DEVICE_NAME,
+        "Duration": f"{duration_min} min",
+        "Features": {"NetShieldLevel": Settings.WIREGUARD_NETSHIELD},
+    }
+    logger.debug("Requesting persistent WireGuard certificate...")
+    try:
+        cert = cast(
+            dict[str, Any],
+            await session.async_api_request(  # pyright: ignore[reportUnknownMemberType]
+                "/vpn/v1/certificate", jsondata=payload
+            ),
+        )
+    except ProtonAPIError as e:
+        raise _api_error(e) from e
+    return cert
+
+
+async def get_wireguard_private_key(session: VPNSession, key_dir: Path) -> str:
+    """Return a WireGuard private key backed by a valid persistent certificate.
+
+    The key is created once and stored in key_dir. Its certificate is only
+    requested again when it is missing or close to expiry.
+    """
+    key_dir.mkdir(parents=True, exist_ok=True)
+    key_fpath = key_dir / _KEY_FILENAME
+    cert_fpath = key_dir / _CERT_FILENAME
+
+    if key_fpath.exists():
+        keys = KeyHandler.from_sk_file(str(key_fpath))  # pyright: ignore[reportUnknownMemberType]
+        if cert_fpath.exists():
+            cert = json.loads(cert_fpath.read_text(encoding="utf-8"))
+            remaining = float(cert["ExpirationTime"]) - time.time()
+            if remaining > Settings.WIREGUARD_CERT_RENEW_DAYS * _SECONDS_PER_DAY:
+                logger.info(
+                    "Reusing WireGuard key (certificate valid for %.0f more days).",
+                    remaining / _SECONDS_PER_DAY,
+                )
+                return keys.x25519_sk_str
+            logger.info("WireGuard certificate expires soon, renewing it.")
+    else:
+        logger.info(f"Generating a new WireGuard key in {key_dir}")
+        keys = KeyHandler()
+        key_fpath.write_text(keys.ed25519_sk_pem, encoding="utf-8")
+
+    cert = await _request_persistent_certificate(session, keys)
+    remaining = float(cert["ExpirationTime"]) - time.time()
+    if cert.get("Mode") != "persistent" or remaining <= 0:
+        raise ProtonVPNAPIError(
+            f"Proton returned an unusable certificate (mode={cert.get('Mode')!r}, "
+            f"seconds remaining={remaining:.0f}); refusing to write WireGuard "
+            "configurations that cannot connect."
+        )
+    cert_fpath.write_text(json.dumps(cert, indent=2), encoding="utf-8")
+    logger.info(
+        "Persistent WireGuard certificate for %r is valid for %.0f days.",
+        cert.get("DeviceName"),
+        remaining / _SECONDS_PER_DAY,
+    )
+    return keys.x25519_sk_str
 
 
 def vpn_servers(
@@ -85,6 +173,7 @@ def vpn_servers(
     session: VPNSession,
     wireguard_port: int,
     server_features: set[ServerFeatureEnum],
+    server_excludes: set[ServerFeatureEnum],
     threshold: int,
 ) -> Generator[VPNServer, None, None]:
     """Generate the available VPN servers for this account.
@@ -101,7 +190,7 @@ def vpn_servers(
     # Build up the list of servers that:
     # - are enabled
     # - are less than or equal to the user tier
-    # - have all the specified features
+    # - have all the required features and none of the excluded ones
     # - have scores lower than threshold
     logical_servers = (
         server
@@ -110,6 +199,7 @@ def vpn_servers(
         and server.tier <= session.server_list.user_tier
         and len(server_features) <= len(server.features)
         and len(server_features & set(server.features)) == len(server_features)
+        and not (server_excludes & set(server.features))
         and server.load <= threshold
     )
 
@@ -119,11 +209,15 @@ def vpn_servers(
             domain=physical_server.domain,
             x25519pk=physical_server.x25519_pk,
             openvpn_ports=client_config.openvpn_ports,  # pyright: ignore[reportArgumentType, reportUnknownArgumentType]
-            wireguard_ports=[wireguard_port],  # pyright: ignore[reportGeneralTypeIssues, reportArgumentType]
+            wireguard_ports=ProtocolPorts(udp=[wireguard_port], tcp=[]),
             server_id=logical_server.id,
-            server_name=f"{logical_server.entry_country.lower()}-{logical_server.name}",
+            # The config's country is the VPN exit location, which is what the
+            # backend uses to pick the test origin.
+            server_name=f"{logical_server.exit_country.lower()}-{logical_server.name}",
             label=physical_server.label,
+            has_ipv6_support=ServerFeatureEnum.IPV6 in logical_server.features,
         )
         for logical_server in logical_servers
         for physical_server in logical_server.physical_servers
+        if physical_server.enabled
     )
