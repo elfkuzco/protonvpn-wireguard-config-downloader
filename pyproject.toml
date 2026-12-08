@@ -169,6 +169,7 @@ proton-vpn-api-core = { url = "https://github.com/ProtonVPN/python-proton-vpn-ap
 [dependency-groups]
 dev = [
     "isort>=6.0.1",
+    "pre-commit>=4.7.0",
     "pyright>=1.1.398",
     "ruff>=0.11.4",
 ]
